@@ -8,11 +8,39 @@
 # unavailable (notably SM_120 / RTX 5090).
 """Triton fallback for DeepSeek V4 sparse FP8 MLA decode."""
 
+import functools
+import os
+
 import torch
 import triton
 import triton.language as tl
 
 LOG2E = 1.4426950408889634
+
+# Prefill-shaped launch config. The stock config (BLOCK_H=8, BLOCK_N=16,
+# num_stages=1) is decode-tuned: with 64 q heads every token spawns 8 CTAs
+# that each re-gather (and re-dequantize) the same selected KV rows, and the
+# 16-row KV tiles keep tl.dot far below tensor-core shape. For extend/prefill
+# batches (num_tokens >= MIN_M) we widen the head block so KV is fetched once
+# per token, widen BLOCK_N, and enable software pipelining. Decode launches
+# (small num_tokens, CUDA-graph captured) keep the stock constants exactly.
+_NSA_PREFILL_ENABLED = os.environ.get("SGLANG_V4_NSA_PREFILL", "1") != "0"
+_NSA_PREFILL_MIN_M = int(os.environ.get("SGLANG_V4_NSA_PREFILL_MIN_M", "1024"))
+_NSA_PREFILL_BLOCK_H = int(os.environ.get("SGLANG_V4_NSA_PREFILL_BLOCK_H", "32"))
+_NSA_PREFILL_BLOCK_N = int(os.environ.get("SGLANG_V4_NSA_PREFILL_BLOCK_N", "32"))
+# stages=2 with 32x32 tiles exceeds sm_120's 101KB shared memory; 1 is safe.
+# Defaults from an offline sweep on RTX PRO 6000 (sm_120), 8192 tokens x 64
+# heads x topk 512: H32/N32/s1/w4 = 6.2ms vs stock 25.8ms (4.15x).
+_NSA_PREFILL_NUM_STAGES = int(os.environ.get("SGLANG_V4_NSA_PREFILL_STAGES", "1"))
+_NSA_PREFILL_NUM_WARPS = int(os.environ.get("SGLANG_V4_NSA_PREFILL_WARPS", "4"))
+
+
+@functools.lru_cache(maxsize=1)
+def _native_fp8_supported() -> bool:
+    # tl.float8e4nv needs SM >= 89; below that the LUT path is mandatory.
+    if not torch.cuda.is_available():
+        return False
+    return torch.cuda.get_device_capability() >= (8, 9)
 
 DEEPSEEK_V4_MLA_HEAD_DIM = 512
 FP8_DS_MLA_FP8_DIM = 448
@@ -96,6 +124,8 @@ def _decode_sparse_attention_fp8_kernel(
     HAS_EXTRA: tl.constexpr,
     HAS_SINK: tl.constexpr,
     LOG2E_CONST: tl.constexpr,
+    USE_NATIVE_FP8: tl.constexpr,
+    K_BF16: tl.constexpr,
 ):
     token_id = tl.program_id(0)
     head_block = tl.program_id(1)
@@ -201,11 +231,17 @@ def _decode_sparse_attention_fp8_kernel(
             mask=valid[:, None] & is_fp8[None, :],
             other=0,
         )
-        # Force unsigned zero-extension: uint8→uint32→int32.
-        # .to(tl.int32) on a uint8 value may sign-extend bytes ≥128
-        # into negative int32, causing an out-of-bounds LUT access.
-        idx = raw.to(tl.uint32).to(tl.int32)
-        fp8_val = tl.load(lut_ptr + idx)
+        if USE_NATIVE_FP8:
+            # SM >= 89: hardware E4M3 conversion, no per-element table
+            # lookup. Identical to the LUT for every non-NaN encoding
+            # (the quantizer never emits 0x7F/0xFF).
+            fp8_val = raw.to(tl.float8e4nv, bitcast=True).to(tl.float32)
+        else:
+            # Force unsigned zero-extension: uint8→uint32→int32.
+            # .to(tl.int32) on a uint8 value may sign-extend bytes ≥128
+            # into negative int32, causing an out-of-bounds LUT access.
+            idx_lut = raw.to(tl.uint32).to(tl.int32)
+            fp8_val = tl.load(lut_ptr + idx_lut)
         fp8_vals = fp8_val * fp8_scale
 
         bf16_offsets = (token_base[:, None] + FP8_DIM) // 2
@@ -217,6 +253,11 @@ def _decode_sparse_attention_fp8_kernel(
             other=0.0,
         ).to(tl.float32)
         k = tl.where(is_fp8[None, :], fp8_vals, bf16_vals)
+        if K_BF16:
+            # E4M3 values (3 mantissa bits) times power-of-two scales are
+            # exact in bf16; keeping k in bf16 halves register pressure and
+            # moves the p@k dot from TF32 to bf16 tensor cores.
+            k = k.to(tl.bfloat16)
 
         qk = tl.dot(q, tl.trans(k.to(q.dtype))) * sm_scale_log2
         qk = tl.where(
@@ -488,7 +529,22 @@ def decode_sparse_attention_triton(
     assert extra_cache is not None
     assert extra_indices is not None
     assert extra_lens is not None
-    BLOCK_H = 8
+    # Decode-tuned stock config (SM_86 heritage); see module header for the
+    # prefill-shaped override rationale.
+    BLOCK_H, BLOCK_N, num_stages, num_warps = 8, 16, 1, 8
+    use_native_fp8 = False
+    k_bf16 = False
+    if (
+        _NSA_PREFILL_ENABLED
+        and num_tokens >= _NSA_PREFILL_MIN_M
+        and _native_fp8_supported()
+    ):
+        BLOCK_H = min(_NSA_PREFILL_BLOCK_H, triton.next_power_of_2(num_heads))
+        BLOCK_N = _NSA_PREFILL_BLOCK_N
+        num_stages = _NSA_PREFILL_NUM_STAGES
+        num_warps = _NSA_PREFILL_NUM_WARPS
+        use_native_fp8 = True
+        k_bf16 = True
     grid = (num_tokens, triton.cdiv(num_heads, BLOCK_H))
     # SM < 90 can't use fp8e4nv; pass nope as uint8 and decode via LUT.
     lut = _get_fp8_e4m3_lut(q.device)
@@ -528,8 +584,8 @@ def decode_sparse_attention_triton(
         out.stride(0),
         out.stride(1),
         out.stride(2),
-        BLOCK_H=8,
-        BLOCK_N=16,
+        BLOCK_H=BLOCK_H,
+        BLOCK_N=BLOCK_N,
         BLOCK_D=DEEPSEEK_V4_MLA_HEAD_DIM,
         FP8_DIM=FP8_DS_MLA_FP8_DIM,
         SCALE_GROUP=FP8_DS_MLA_SCALE_GROUP,
@@ -538,6 +594,8 @@ def decode_sparse_attention_triton(
         HAS_EXTRA=has_extra,
         HAS_SINK=attn_sink is not None,
         LOG2E_CONST=LOG2E,
-        num_stages=1,  # SM_86 tuned: single-stage pipeline fits 99KB LDS
-        num_warps=8,
+        USE_NATIVE_FP8=use_native_fp8,
+        K_BF16=k_bf16,
+        num_stages=num_stages,  # stock: 1 (SM_86 tuned, fits 99KB LDS)
+        num_warps=num_warps,
     )
