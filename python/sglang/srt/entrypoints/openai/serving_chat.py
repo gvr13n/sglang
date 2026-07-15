@@ -1245,11 +1245,17 @@ class OpenAIServingChat(OpenAIServingBase):
         if not self.reasoning_parser:
             return False
         if self.reasoning_parser in ["deepseek-v3", "deepseek-v4"]:
-            # Models that require explicit enable thinking (thinking=True)
-            return (
+            # Models that require explicit enable thinking (thinking=True).
+            # SGLANG_ENABLE_THINKING counts as enabled: it injects
+            # thinking=True into the chat template (see _process_messages),
+            # so the output starts inside a think block and the parser must
+            # be forced accordingly. Per-request value wins; env is fallback.
+            if (
                 request.chat_template_kwargs is not None
-                and request.chat_template_kwargs.get("thinking") is True
-            )
+                and "thinking" in request.chat_template_kwargs
+            ):
+                return request.chat_template_kwargs.get("thinking") is True
+            return envs.SGLANG_ENABLE_THINKING.get()
         if self.reasoning_parser in ["kimi_k2"]:
             # Models that thinking by default, and can be disabled by setting thinking=False
             return (
