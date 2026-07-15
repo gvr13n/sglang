@@ -761,6 +761,13 @@ class SharedFullContext:
 
         Uses double buffering (2 experts) to reduce memory usage while maintaining
         pipeline efficiency: write(e+1) || copy(e) only needs 2 buffers.
+
+        NOTE (2026-07-15, measured): keep the staging at 2x1 expert. The 25.5MB
+        double buffer fits the CPU's L3 (64MB on Zen5); an 8-expert batched
+        variant (204MB) fell out of L3 and REGRESSED prefill 912 -> 740 tok/s
+        (prepare 137.6 -> 183.6 ms/layer). The GPU-idle time during prepare is
+        the serial thread-pooled CPU write itself (~0.65ms/expert, RAM-bound),
+        not sync overhead; do not retry sync batching.
         """
         # Set NUMA local allocation policy to allocate on local NUMA node
         libnuma = ctypes.CDLL("libnuma.so.1")
@@ -1251,6 +1258,151 @@ class SharedFullContext:
             logical_to_gpu_index=None,
         )
 
+    # ------------------------------------------------------------------
+    # Direct-DMA reload (MXFP4, 1 CPU part x 1 GPU part)
+    #
+    # The staged path passes every CPU-resident expert through a pinned
+    # staging buffer: kt's thread pool memcpys the arena into staging
+    # (~0.65ms/expert, RAM-bound), then the GPU DMAs it out. Since the
+    # MXFP4 AVX-512 backend stores weights byte-identical to the GPU flat
+    # tensors (and fp32 group scales), we can cudaHostRegister the arenas
+    # once per layer and DMA straight from expert storage: the CPU write
+    # disappears from the hot path entirely. Falls back to the staged path
+    # on any failure (older kt build without expert_buffer_info, TP != 1,
+    # non-fp32 GPU scale tensors, registration failure).
+    # Origin: sglang 本身 (SM_120 prefill reload).
+    # ------------------------------------------------------------------
+
+    def _dma_state(self):
+        if not hasattr(self, "_dma"):
+            self._dma = {
+                "enabled": (
+                    os.environ.get("SGLANG_KT_DIRECT_DMA", "1") != "0"
+                    and get_tensor_model_parallel_world_size() == 1
+                    and getattr(self, "_is_mxfp4_quant", False)
+                ),
+                "layers": {},
+                "stream": None,
+            }
+        return self._dma
+
+    def _dma_layer_table(self, wrapper, cpu_expert_ids):
+        """Build (once per layer) pinned CPU tensors viewing kt's expert arenas."""
+        state = self._dma_state()
+        key = getattr(wrapper, "layer_idx", id(wrapper))
+        table = state["layers"].get(key)
+        if table is not None:
+            return table
+
+        if not hasattr(wrapper, "expert_buffer_info"):
+            raise RuntimeError("kt wrapper has no expert_buffer_info (older kt-kernel build)")
+
+        layer = self.gpu_layer
+        if layer.w13_weight_scale_inv.dtype != torch.float32:
+            raise RuntimeError(
+                f"GPU scale dtype {layer.w13_weight_scale_inv.dtype} != float32; "
+                "arena fp32 scales cannot DMA without conversion"
+            )
+        two_n = layer.w13_weight.shape[1]
+        n = two_n // 2
+        k = layer.w2_weight.shape[1]
+
+        cudart = torch.cuda.cudart()
+
+        def wrap(ptr, nbytes, dtype, shape):
+            arr = (ctypes.c_uint8 * nbytes).from_address(ptr)
+            return torch.frombuffer(arr, dtype=dtype).view(shape)
+
+        t0 = time.perf_counter()
+        table = {}
+        for e in cpu_expert_ids:
+            parts = wrapper.expert_buffer_info(e)
+            if len(parts) != 1:
+                raise RuntimeError(f"direct-DMA needs 1 CPU TP part, got {len(parts)}")
+            gate_b, up_b, down_b, gate_d, up_d, down_d, wb, sb = parts[0]
+            # Register each region; coalesce weight+scale when contiguous.
+            regions = []
+            for b_ptr, d_ptr in ((gate_b, gate_d), (up_b, up_d), (down_b, down_d)):
+                if d_ptr == b_ptr + wb:
+                    regions.append((b_ptr, wb + sb))
+                else:
+                    regions.append((b_ptr, wb))
+                    regions.append((d_ptr, sb))
+            for ptr, sz in regions:
+                rc = cudart.cudaHostRegister(ptr, sz, 0)
+                if int(rc) != 0:
+                    raise RuntimeError(f"cudaHostRegister({ptr:#x}, {sz}) rc={int(rc)}")
+            s_cols_13 = (sb // 4) // n
+            s_cols_2 = (sb // 4) // k
+            table[e] = (
+                wrap(gate_b, wb, torch.uint8, (n, wb // n)),
+                wrap(up_b, wb, torch.uint8, (n, wb // n)),
+                wrap(down_b, wb, torch.uint8, (k, wb // k)),
+                wrap(gate_d, sb, torch.float32, (n, s_cols_13)),
+                wrap(up_d, sb, torch.float32, (n, s_cols_13)),
+                wrap(down_d, sb, torch.float32, (k, s_cols_2)),
+            )
+        state["layers"][key] = table
+        logger.info(
+            "KT direct-DMA: registered %d experts (%.0f MB) for layer %s in %.2fs",
+            len(cpu_expert_ids),
+            len(cpu_expert_ids) * (3 * (wb + sb)) / 1e6,
+            key,
+            time.perf_counter() - t0,
+        )
+        return table
+
+    def _prepare_weight_mxfp4_dma(self, wrapper, original_layer, gpu_experts_mask,
+                                  logical_to_gpu_index):
+        """Byte-copy all experts into the flat tensors: GPU-resident via D2D,
+        CPU-resident via direct DMA from kt's registered arenas."""
+        layer = self.gpu_layer
+        num_experts = layer.num_experts
+        device = layer.w13_weight.device
+
+        gpu_expert_ids, cpu_expert_ids = [], []
+        if gpu_experts_mask is not None and original_layer is not None and logical_to_gpu_index is not None:
+            for e in range(num_experts):
+                (gpu_expert_ids if gpu_experts_mask[e].item() else cpu_expert_ids).append(e)
+        else:
+            cpu_expert_ids = list(range(num_experts))
+
+        # GPU-resident experts: fast D2D from the persistent flat tensors.
+        if gpu_expert_ids:
+            for e in gpu_expert_ids:
+                gpu_idx = logical_to_gpu_index[e].item()
+                for name in self.WEIGHT_NAMES_FP8:
+                    src = getattr(original_layer, name)
+                    getattr(layer, name)[e].copy_(src[gpu_idx], non_blocking=True)
+
+        if not cpu_expert_ids:
+            return
+
+        table = self._dma_layer_table(wrapper, cpu_expert_ids)
+
+        state = self._dma_state()
+        if state["stream"] is None:
+            state["stream"] = torch.cuda.Stream(device=device)
+        copy_stream = state["stream"]
+
+        two_n = layer.w13_weight.shape[1]
+        n = two_n // 2
+        w13_u8 = layer.w13_weight.data.view(torch.uint8)
+        w2_u8 = layer.w2_weight.data.view(torch.uint8)
+        w13_s = layer.w13_weight_scale_inv.data
+        w2_s = layer.w2_weight_scale_inv.data
+
+        with torch.cuda.stream(copy_stream):
+            for e in cpu_expert_ids:
+                gate_w, up_w, down_w, gate_s, up_s, down_s = table[e]
+                w13_u8[e, :n].copy_(gate_w, non_blocking=True)
+                w13_u8[e, n:].copy_(up_w, non_blocking=True)
+                w2_u8[e].copy_(down_w, non_blocking=True)
+                w13_s[e, :n].copy_(gate_s, non_blocking=True)
+                w13_s[e, n:].copy_(up_s, non_blocking=True)
+                w2_s[e].copy_(down_s, non_blocking=True)
+        torch.cuda.current_stream(device).wait_stream(copy_stream)
+
     def _prepare_weight_mxfp4(self, wrapper, original_layer=None, gpu_experts_mask=None,
                               logical_to_gpu_index=None):
         """Prepare V4-Flash MXFP4 weights for the full-GPU prefill fallback.
@@ -1280,13 +1432,64 @@ class SharedFullContext:
 
         Origin: sglang 本身 (V4-Flash full-GPU prefill fallback compat).
         """
-        # Phase 1+2: byte-copy via the FP8 path (works for FP4-packed bytes).
-        self._prepare_weight_fp8(
-            wrapper,
-            original_layer=original_layer,
-            gpu_experts_mask=gpu_experts_mask,
-            logical_to_gpu_index=logical_to_gpu_index,
-        )
+        # Phase 1+2: byte-copy all 256 experts into the flat tensors.
+        # Preferred: direct DMA from kt's registered arenas (no staged CPU
+        # write). Fallback: the staged FP8 byte-copy pipeline.
+        state = self._dma_state()
+        if state["enabled"]:
+            try:
+                self._prepare_weight_mxfp4_dma(
+                    wrapper, original_layer, gpu_experts_mask, logical_to_gpu_index
+                )
+            except Exception as ex:
+                logger.warning(
+                    "KT direct-DMA reload unavailable (%s); using staged path", ex
+                )
+                state["enabled"] = False
+        if state["enabled"] and os.environ.get("SGLANG_KT_DMA_VERIFY", "0") == "1":
+            # Debug: overwrite with the staged path and diff on the host
+            # (no GPU headroom for snapshots next to the resident model).
+            torch.cuda.synchronize()
+            layer = self.gpu_layer
+            snaps = {
+                name: getattr(layer, name).data.cpu()
+                for name in self.WEIGHT_NAMES_FP8
+            }
+            self._prepare_weight_fp8(
+                wrapper, original_layer=original_layer,
+                gpu_experts_mask=gpu_experts_mask,
+                logical_to_gpu_index=logical_to_gpu_index,
+            )
+            torch.cuda.synchronize()
+            lidx = getattr(wrapper, "layer_idx", "?")
+            for name in self.WEIGHT_NAMES_FP8:
+                snap = snaps.pop(name)
+                cur = getattr(layer, name).data.cpu()
+                a8 = snap.view(torch.uint8)
+                b8 = cur.view(torch.uint8)
+                if torch.equal(a8, b8):
+                    logger.info("DMA-VERIFY L%s %s: byte-equal", lidx, name)
+                else:
+                    ne = a8 != b8
+                    per_e = ne.view(ne.shape[0], -1).any(dim=1)
+                    bad = per_e.nonzero().flatten().tolist()
+                    if snap.dtype.is_floating_point:
+                        d = (snap.float() - cur.float()).abs()
+                    else:
+                        d = (a8.float() - b8.float()).abs()
+                    logger.warning(
+                        "DMA-VERIFY L%s %s: MISMATCH %d/%d bytes, %d experts %s..., maxdiff %.4e",
+                        lidx, name, ne.sum().item(), ne.numel(), len(bad), bad[:8],
+                        d.max().item(),
+                    )
+                del snap, cur
+        if not state["enabled"]:
+            self._prepare_weight_fp8(
+                wrapper,
+                original_layer=original_layer,
+                gpu_experts_mask=gpu_experts_mask,
+                logical_to_gpu_index=logical_to_gpu_index,
+            )
 
         # Phase 3: re-swizzle the now-256-expert flat tensors into the
         # triton_kernels form `gpu_method.apply` will consume. Ensure all
@@ -2962,7 +3165,14 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
             # if supported (e.g. Marlin repack for Fp8MarlinMoEMethod).
             # The ctx.load() call writes raw fp8 weights; downstream apply()
             # expects repacked format.
-            _needs_repack = hasattr(ctx.gpu_method, "process_weights_after_loading")
+            # V4-Flash MXFP4 already re-swizzles inside ctx.load() (Phase 3
+            # of `_prepare_weight_mxfp4`); running it a second time here
+            # repeats the full 256-expert post-load on every layer of every
+            # chunk for nothing. Origin: sglang 本身 (V4-Flash full-GPU
+            # prefill fallback compat).
+            _needs_repack = hasattr(
+                ctx.gpu_method, "process_weights_after_loading"
+            ) and not getattr(ctx, "_is_mxfp4_quant", False)
             if _needs_repack:
                 ctx.gpu_method.process_weights_after_loading(ctx.gpu_layer)
 
