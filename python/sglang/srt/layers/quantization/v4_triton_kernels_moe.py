@@ -386,6 +386,59 @@ def convert_v4_weights_to_triton_kernels(
 # -----------------------------------------------------------------------------
 
 
+# Prefill opt-flags override for the simulated-MXFP path. The upstream
+# heuristic in `make_default_opt_flags_nvidia` picks block_m/n/k from
+# datacenter-oriented tables (128x256x256 at prefill M); on SM_120 that tile
+# needs more shared memory than the SM has (101KB), `compute_num_stages`
+# lands at 0 (neutralized to 1 by the source patch in `_patch_strided_mxfp`),
+# and the GEMM runs with a single pipeline stage: measured 342ms per layer
+# at M=8192 (~7 TFLOPS). Constraining to a tile that fits smem with real
+# pipelining (block_m=64, block_k=64, num_stages=3) measures 13ms (~190
+# TFLOPS), bitwise-comparable output. Applied only when M >= min_m: small-M
+# (decode) auto-tuning already picks good small tiles, and decode runs
+# inside CUDA graphs that must not see changed global constraints.
+# Origin: sglang 本身 (SM_120 simulated-MXFP prefill tile fix).
+_TK_PREFILL_MIN_M = int(os.environ.get("SGLANG_V4_TK_PREFILL_MIN_M", "1024"))
+_TK_PREFILL_BLOCK_M = int(os.environ.get("SGLANG_V4_TK_PREFILL_BLOCK_M", "64"))
+_TK_PREFILL_BLOCK_K = int(os.environ.get("SGLANG_V4_TK_PREFILL_BLOCK_K", "64"))
+_TK_PREFILL_NUM_STAGES = int(os.environ.get("SGLANG_V4_TK_PREFILL_NUM_STAGES", "3"))
+
+
+class _prefill_opt_flags:
+    """Scoped opt-flags constraints for large-M (prefill) matmul_ogs calls.
+
+    Saves and restores the module-global `_opt_flags_constraints` so the
+    override cannot leak into decode-path compilations.
+    """
+
+    def __init__(self, m: int):
+        self._active = _use_strided_layout() and m >= _TK_PREFILL_MIN_M
+        self._saved = None
+
+    def __enter__(self):
+        if not self._active:
+            return self
+        import triton_kernels.matmul_ogs_details.opt_flags as _of
+
+        self._saved = dict(_of._opt_flags_constraints)
+        _of.update_opt_flags_constraints(
+            {
+                "is_persistent": False,
+                "block_m": _TK_PREFILL_BLOCK_M,
+                "block_k": _TK_PREFILL_BLOCK_K,
+                "num_stages": _TK_PREFILL_NUM_STAGES,
+            }
+        )
+        return self
+
+    def __exit__(self, *exc):
+        if self._saved is not None:
+            import triton_kernels.matmul_ogs_details.opt_flags as _of
+
+            _of._opt_flags_constraints = self._saved
+        return False
+
+
 def apply_v4_triton_kernels_moe(
     *,
     hidden_states: torch.Tensor,    # [M, K] bf16
@@ -432,41 +485,42 @@ def apply_v4_triton_kernels_moe(
         topk_ids, topk_weights, num_experts
     )
 
-    # gemm1: hidden_states (M, K) @ w13 → (M*topk, 2*N) bf16
-    intermediate1 = matmul_ogs(
-        hidden_states,
-        w13_swiz,
-        None,  # bias
-        routing_data,
-        gather_indx=gather_indx,
-        precision_config=w13_pcg,
-    )
-    # intermediate1 shape: [M*topk, 2*N]; layout = [gate, up] along last dim.
-    # We skipped reorder_w1w3_to_w3w1 for this path so the natural [w1, w3]
-    # = [gate, up] order from the checkpoint is preserved.
-    if swiglu_limit is not None:
-        # 2604B asymmetric SwiGLU clamp. View slices and clamp_ in place to
-        # avoid chunk+cat copy; safe because intermediate1 is a fresh
-        # matmul_ogs output, not a cached buffer.
-        N_int = intermediate1.shape[-1] // 2
-        intermediate1[..., :N_int].clamp_(max=swiglu_limit)
-        intermediate1[..., N_int:].clamp_(min=-swiglu_limit, max=swiglu_limit)
-    M_topk = intermediate1.shape[0]
-    intermediate2 = torch.empty(
-        (M_topk, N), device=hidden_states.device, dtype=hidden_states.dtype
-    )
-    silu_and_mul(intermediate1.view(-1, 2 * N), intermediate2)
+    with _prefill_opt_flags(M):
+        # gemm1: hidden_states (M, K) @ w13 → (M*topk, 2*N) bf16
+        intermediate1 = matmul_ogs(
+            hidden_states,
+            w13_swiz,
+            None,  # bias
+            routing_data,
+            gather_indx=gather_indx,
+            precision_config=w13_pcg,
+        )
+        # intermediate1 shape: [M*topk, 2*N]; layout = [gate, up] along last
+        # dim. We skipped reorder_w1w3_to_w3w1 for this path so the natural
+        # [w1, w3] = [gate, up] order from the checkpoint is preserved.
+        if swiglu_limit is not None:
+            # 2604B asymmetric SwiGLU clamp. View slices and clamp_ in place
+            # to avoid chunk+cat copy; safe because intermediate1 is a fresh
+            # matmul_ogs output, not a cached buffer.
+            N_int = intermediate1.shape[-1] // 2
+            intermediate1[..., :N_int].clamp_(max=swiglu_limit)
+            intermediate1[..., N_int:].clamp_(min=-swiglu_limit, max=swiglu_limit)
+        M_topk = intermediate1.shape[0]
+        intermediate2 = torch.empty(
+            (M_topk, N), device=hidden_states.device, dtype=hidden_states.dtype
+        )
+        silu_and_mul(intermediate1.view(-1, 2 * N), intermediate2)
 
-    # gemm2: (M*topk, N) @ w2 → (M, K), with gammas=topk_weights for combine
-    output = matmul_ogs(
-        intermediate2,
-        w2_swiz,
-        None,
-        routing_data,
-        scatter_indx=scatter_indx,
-        precision_config=w2_pcg,
-        gammas=routing_data.gate_scal,
-    )
+        # gemm2: (M*topk, N) @ w2 → (M, K), with gammas=topk_weights for combine
+        output = matmul_ogs(
+            intermediate2,
+            w2_swiz,
+            None,
+            routing_data,
+            scatter_indx=scatter_indx,
+            precision_config=w2_pcg,
+            gammas=routing_data.gate_scal,
+        )
 
     # routed_scaling_factor is NOT applied here; the caller
     # (mxfp4_deepseek.apply) handles it to stay consistent with the trtllm
