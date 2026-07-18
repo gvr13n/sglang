@@ -107,6 +107,7 @@ class KTConfig:
     num_layers: Optional[int] = None
     gpu_prefill_token_threshold: Optional[int] = None
     kt_enable_dynamic_expert_update: bool = False
+    kt_skip_gpu_expert_cpu_copy: bool = False
     expert_lora_path: Optional[str] = None
 
 
@@ -1352,6 +1353,61 @@ class SharedFullContext:
         )
         return table
 
+    def _dma_layer_slab(self, wrapper, cpu_expert_ids):
+        """Layer-slab descriptor for bulk DMA (one registered region, one H2D).
+
+        Requires the kt-kernel per-layer contiguous weight slab
+        (layer_buffer_info accessor): all resident experts' BufferB storage in
+        one allocation, blocks [gate | up | down] at 0 / blk_gu / 2*blk_gu,
+        weight bytes followed by fp32 group scales inside each block.
+        """
+        state = self._dma_state()
+        slabs = state.setdefault("slabs", {})
+        key = getattr(wrapper, "layer_idx", id(wrapper))
+        slab = slabs.get(key)
+        if slab is not None:
+            return slab
+
+        if not hasattr(wrapper, "layer_buffer_info"):
+            raise RuntimeError("kt wrapper has no layer_buffer_info (older kt-kernel build)")
+        layer = self.gpu_layer
+        if layer.w13_weight_scale_inv.dtype != torch.float32:
+            raise RuntimeError("GPU scale dtype != float32; arena fp32 scales cannot DMA")
+        parts = wrapper.layer_buffer_info()
+        if len(parts) != 1:
+            raise RuntimeError(f"slab DMA needs 1 CPU TP part, got {len(parts)}")
+        desc = parts[0]
+        base, stride, blk_gu, blk_down, cnt = (int(x) for x in desc[:5])
+        ids = [int(x) for x in desc[5:5 + cnt]]
+        if base == 0 or cnt == 0:
+            raise RuntimeError("empty layer slab")
+        if sorted(ids) != sorted(int(e) for e in cpu_expert_ids):
+            raise RuntimeError("slab expert set != this layer's CPU expert set")
+        einfo = wrapper.expert_buffer_info(ids[0])
+        if len(einfo) != 1:
+            raise RuntimeError("slab DMA needs 1 CPU TP part")
+        wb, sb = int(einfo[0][6]), int(einfo[0][7])
+        if wb + sb > blk_gu or 2 * blk_gu + wb + sb > stride:
+            raise RuntimeError("slab geometry mismatch (wb/sb vs blk_gu/stride)")
+
+        nbytes = stride * cnt
+        t0 = time.perf_counter()
+        cudart = torch.cuda.cudart()
+        rc = cudart.cudaHostRegister(base, nbytes, 0)
+        if int(rc) != 0:
+            raise RuntimeError(f"cudaHostRegister({base:#x}, {nbytes}) rc={int(rc)}")
+        arr = (ctypes.c_uint8 * nbytes).from_address(base)
+        host = torch.frombuffer(arr, dtype=torch.uint8)
+        ids_gpu = torch.tensor(ids, dtype=torch.long, device=layer.w13_weight.device)
+        slab = {"host": host, "n": cnt, "stride": stride, "blk_gu": blk_gu,
+                "wb": wb, "sb": sb, "ids_gpu": ids_gpu, "nbytes": nbytes}
+        slabs[key] = slab
+        logger.info(
+            "KT slab-DMA: registered layer %s slab (%d experts, %.0f MB) in %.2fs",
+            key, cnt, nbytes / 1e6, time.perf_counter() - t0,
+        )
+        return slab
+
     def _prepare_weight_mxfp4_dma(self, wrapper, original_layer, gpu_experts_mask,
                                   logical_to_gpu_index):
         """Byte-copy all experts into the flat tensors: GPU-resident via D2D,
@@ -1378,8 +1434,6 @@ class SharedFullContext:
         if not cpu_expert_ids:
             return
 
-        table = self._dma_layer_table(wrapper, cpu_expert_ids)
-
         state = self._dma_state()
         if state["stream"] is None:
             state["stream"] = torch.cuda.Stream(device=device)
@@ -1391,6 +1445,107 @@ class SharedFullContext:
         w2_u8 = layer.w2_weight.data.view(torch.uint8)
         w13_s = layer.w13_weight_scale_inv.data
         w2_s = layer.w2_weight_scale_inv.data
+
+        # Bulk slab path: one H2D of the layer's contiguous arena slab into a
+        # reusable GPU staging buffer (~55GB/s measured vs ~34 for the
+        # per-tensor loop), then 6 index_copy_ scatters at device bandwidth.
+        slab = None
+        if os.environ.get("SGLANG_KT_DMA_SLAB", "1") != "0":
+            try:
+                slab = self._dma_layer_slab(wrapper, cpu_expert_ids)
+            except Exception as ex:
+                if not state.get("slab_warned"):
+                    logger.warning(
+                        "KT slab-DMA unavailable (%s); using per-expert DMA", ex
+                    )
+                    state["slab_warned"] = True
+
+        if slab is not None:
+            # Stream the slab through a bounded staging buffer in expert groups
+            # (~1GB contiguous H2D each keeps full bandwidth) instead of staging
+            # whole layers: frequency placement makes some layers nearly all-CPU
+            # (layer 0 is 255 experts = 4GB slab) while VRAM slack at
+            # mem-frac 0.88 is ~2.4GB and also serves the NSA indexer.
+            # Allocated per call so the pool gets it back between prefills.
+            cnt, stride, blk_gu = slab["n"], slab["stride"], slab["blk_gu"]
+            wb, sb = slab["wb"], slab["sb"]
+            ids_gpu = slab["ids_gpu"]
+            host = slab["host"]
+            k = layer.w2_weight.shape[1]
+            wcols13, wcols2 = wb // n, wb // k
+            scols13, scols2 = (sb // 4) // n, (sb // 4) // k
+            cap = int(os.environ.get("SGLANG_KT_DMA_SLAB_STAGING_MB", "1024")) << 20
+            group = max(1, min(cnt, (cap // 2) // stride))
+            if state.get("stream2") is None:
+                state["stream2"] = torch.cuda.Stream(device=device)
+            scatter_stream = state["stream2"]
+            do_time = os.environ.get("SGLANG_KT_DMA_TIME", "0") == "1"
+            try:
+                # Two staging buffers: H2D group i+1 (copy_stream) overlaps the
+                # scatter of group i (scatter_stream).
+                bufs = [
+                    torch.empty(group * stride, dtype=torch.uint8, device=device)
+                    for _ in range(2)
+                ]
+                bufs_f = [b.view(torch.float32) for b in bufs]
+                free_ev = [torch.cuda.Event(), torch.cuda.Event()]
+                if do_time:
+                    t_start, t_end = torch.cuda.Event(True), torch.cuda.Event(True)
+                    t_start.record(copy_stream)
+                copied = 0
+                for gi, g0 in enumerate(range(0, cnt, group)):
+                    g = min(cnt, g0 + group) - g0
+                    b = gi & 1
+                    stg, stg_f = bufs[b], bufs_f[b]
+
+                    def u8v(off, rows, cols):
+                        return torch.as_strided(stg, (g, rows, cols), (stride, cols, 1), off)
+
+                    def f32v(off, rows, cols):
+                        return torch.as_strided(
+                            stg_f, (g, rows, cols), (stride // 4, cols, 1), off // 4
+                        )
+
+                    with torch.cuda.stream(copy_stream):
+                        if gi >= 2:
+                            copy_stream.wait_event(free_ev[b])
+                        stg[: g * stride].copy_(
+                            host[g0 * stride : (g0 + g) * stride], non_blocking=True
+                        )
+                        copied += g * stride
+                    scatter_stream.wait_stream(copy_stream)
+                    with torch.cuda.stream(scatter_stream):
+                        ids_g = ids_gpu[g0 : g0 + g]
+                        w13_u8[:, :n].index_copy_(0, ids_g, u8v(0, n, wcols13))
+                        w13_u8[:, n:].index_copy_(0, ids_g, u8v(blk_gu, n, wcols13))
+                        w2_u8.index_copy_(0, ids_g, u8v(2 * blk_gu, k, wcols2))
+                        w13_s[:, :n].index_copy_(0, ids_g, f32v(wb, n, scols13))
+                        w13_s[:, n:].index_copy_(0, ids_g, f32v(blk_gu + wb, n, scols13))
+                        w2_s.index_copy_(0, ids_g, f32v(2 * blk_gu + wb, k, scols2))
+                        free_ev[b].record(scatter_stream)
+                if do_time:
+                    t_end.record(copy_stream)
+                cur = torch.cuda.current_stream(device)
+                cur.wait_stream(scatter_stream)
+                cur.wait_stream(copy_stream)
+                if do_time:
+                    t_end.synchronize()
+                    ms = t_start.elapsed_time(t_end)
+                    logger.info(
+                        "KT slab-DMA timing L%s: %dMB H2D in %.1fms = %.1fGB/s",
+                        getattr(wrapper, "layer_idx", "?"), copied >> 20, ms,
+                        copied / ms / 1e6,
+                    )
+                del bufs, bufs_f
+                return
+            except torch.OutOfMemoryError as ex:
+                if not state.get("slab_oom_warned"):
+                    logger.warning(
+                        "KT slab-DMA staging OOM (%s); per-expert DMA for this layer", ex
+                    )
+                    state["slab_oom_warned"] = True
+
+        table = self._dma_layer_table(wrapper, cpu_expert_ids)
 
         with torch.cuda.stream(copy_stream):
             for e in cpu_expert_ids:
@@ -2339,6 +2494,7 @@ def create_kt_config_from_server_args(
         num_layers=num_layers,
         gpu_prefill_token_threshold=server_args.kt_gpu_prefill_token_threshold,
         kt_enable_dynamic_expert_update=server_args.kt_enable_dynamic_expert_update,
+        kt_skip_gpu_expert_cpu_copy=server_args.kt_skip_gpu_expert_cpu_copy,
         expert_lora_path=getattr(server_args, "kt_expert_lora_path", None),
     )
 
@@ -2861,12 +3017,29 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
                     max_cache_depth=1,
                 )
             else:
+                _method = (self.kt_config.method or "").upper()
+                _dyn = self.kt_config.kt_enable_dynamic_expert_update
+                _mask_static = _method == "MXFP4" or (_method == "MXFP8" and not _dyn)
+                _kt_skip_cpu_copy = self.kt_config.kt_skip_gpu_expert_cpu_copy and _mask_static
+                if (
+                    self.kt_config.kt_skip_gpu_expert_cpu_copy
+                    and not _kt_skip_cpu_copy
+                    and self.kt_config.layer_idx == 0
+                ):
+                    logger.warning(
+                        "--kt-skip-gpu-expert-cpu-copy ignored: requires MXFP4, or "
+                        "MXFP8 with dynamic expert update disabled "
+                        "(method=%s, kt_enable_dynamic_expert_update=%s).",
+                        _method,
+                        _dyn,
+                    )
                 self.wrapper = KTMoEWrapper(
                     **common_wrapper_kwargs,
                     swiglu_limit=_kt_swiglu_limit,
                     swiglu_alpha=_kt_swiglu_alpha,
                     method=self.kt_config.method,
                     max_deferred_experts_per_token=layer_max_deferred,
+                    skip_gpu_expert_cpu_copy=_kt_skip_cpu_copy,
                 )
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
